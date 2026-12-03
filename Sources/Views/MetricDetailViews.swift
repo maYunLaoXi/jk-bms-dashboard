@@ -128,79 +128,307 @@ private struct PulsingDot: View {
 
 // MARK: - 各指标详情内容
 
-/// 电流全屏：大表盘 + 充放峰值 + 实时功率换算
+/// 电流全屏：左右汽车风格表盘（电流 + 功率），读数居中显示
 struct CurrentDetailView: View {
     let data: BMSData
     var maxCharge: Double
     var maxDischarge: Double
 
     var body: some View {
-        HStack(spacing: 24) {
-            VStack(spacing: 8) {
-                BigCurrentGauge(current: data.current,
-                                maxCharge: maxCharge,
-                                maxDischarge: maxDischarge)
-                    .frame(maxWidth: 340)
-                Text("充放电状态: \(data.isCharging ? "充电中" : data.isDischarging ? "放电中" : "静置")")
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundColor(Theme.onSurfaceVariant)
-            }
-            .frame(maxWidth: .infinity)
+        GeometryReader { geo in
+            let side = min(geo.size.height * 1.04, (geo.size.width - 110) / 2)
+            HStack(alignment: .center, spacing: 4) {
+                // 左：电流表
+                AutomotiveGauge(value: data.current,
+                                minValue: 10,
+                                maxValue: -35,
+                                redFrom: -35,
+                                redTo: -30,
+                                majorStep: 5,
+                                title: "电流",
+                                titleColor: Theme.secondary)
+                    .frame(width: side, height: side)
 
-            VStack(spacing: 10) {
-                DetailStatRow(label: "本次最大充电", value: String(format: "+%.1f A", maxCharge), color: Theme.secondary)
-                DetailStatRow(label: "本次最大放电", value: String(format: "-%.1f A", maxDischarge), color: Theme.error)
-                DetailStatRow(label: "实时功率", value: String(format: "%.1f W", abs(data.power)), color: Theme.primaryContainer)
-                DetailStatRow(label: "数据帧", value: "\(data.frameCount)", color: Theme.onSurface)
-                Spacer(minLength: 0)
+                // 中：读数
+                VStack(spacing: 8) {
+                    VStack(spacing: 2) {
+                        Text(String(format: "%+.1f", data.current))
+                            .font(.metric(30, weight: .semibold))
+                            .foregroundColor(data.current >= 0 ? Theme.secondary : Theme.error)
+                            .minimumScaleFactor(0.5)
+                        Text("A")
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(Theme.onSurfaceVariant)
+                        Text("充放电状态: \(data.isCharging ? "充电中" : data.isDischarging ? "放电中" : "静置")")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(Theme.onSurfaceVariant)
+                    }
+                    Divider().background(Theme.outlineVariant.opacity(0.4))
+                    VStack(spacing: 2) {
+                        Text(String(format: "%.1f", abs(data.power)))
+                            .font(.metric(30, weight: .semibold))
+                            .foregroundColor(data.power >= 0 ? Theme.primaryContainer : Theme.error)
+                            .minimumScaleFactor(0.5)
+                        Text("W")
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(Theme.onSurfaceVariant)
+                        Text(data.power >= 0 ? "充电输入" : "放电输出")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(Theme.onSurfaceVariant)
+                    }
+                }
+                .frame(width: 118)
+
+                // 右：功率表
+                AutomotiveGauge(value: abs(data.power),
+                                minValue: 0,
+                                maxValue: 2000,
+                                redFrom: 1800,
+                                majorStep: 250,
+                                title: "功率",
+                                titleColor: Theme.primaryContainer)
+                    .frame(width: side, height: side)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .position(x: geo.size.width / 2, y: geo.size.height / 2)
         }
-        .padding(.horizontal, 24)
+        .padding(.horizontal, 8)
     }
 }
 
-/// 大号电流半圆表盘（详情页专用，带刻度文字）
-struct BigCurrentGauge: View {
-    var current: Double
-    var maxCharge: Double
-    var maxDischarge: Double
+/// 汽车风格圆表盘：带刻度间隔、指针、红区；打开时先最小值→最大值扫表再回落到实际值
+struct AutomotiveGauge: View {
+    var value: Double
+    var minValue: Double
+    var maxValue: Double
+    var redFrom: Double
+    var redTo: Double? = nil
+    var majorStep: Double
+    var title: String
+    var titleColor: Color
 
-    private var chargeLimit: Double { max(10.0, maxCharge) }
-    private var dischargeLimit: Double { max(25.0, maxDischarge) }
-    private var normalized: Double {
-        let clamped = max(-dischargeLimit, min(chargeLimit, current))
-        return 1 - (clamped - (-dischargeLimit)) / (chargeLimit - (-dischargeLimit))
+    @State private var displayed: Double?
+    @State private var sweeping = true
+
+    private static let startAngle: Double = 135   // 左下
+    private static let sweepAngle: Double = 270   // 经顶部到右下
+
+    private var shown: Double { displayed ?? value }
+
+    /// 红区数值范围（支持 minValue > maxValue 的反向刻度）
+    private var redRange: (lower: Double, upper: Double) {
+        let to = redTo ?? maxValue
+        return (min(redFrom, to), max(redFrom, to))
+    }
+
+    /// 红区对应的起始角与扫过角
+    private var redArc: (start: Double, sweep: Double) {
+        let a0 = angle(for: redFrom)
+        let a1 = angle(for: redTo ?? maxValue)
+        return (min(a0, a1), abs(a1 - a0))
+    }
+
+    private func angle(for v: Double) -> Double {
+        // 兼容反向刻度（minValue > maxValue）：先在数值区间内钳制
+        let lo = min(minValue, maxValue)
+        let hi = max(minValue, maxValue)
+        let t = (min(hi, max(lo, v)) - minValue) / (maxValue - minValue)
+        return Self.startAngle + Self.sweepAngle * t
     }
 
     var body: some View {
-        VStack(spacing: 6) {
+        GeometryReader { geo in
+            let size = min(geo.size.width, geo.size.height)
+            let r = size / 2
             ZStack {
-                GaugeArc(fraction: 1)
-                    .stroke(Theme.surfaceHighest, style: StrokeStyle(lineWidth: 18, lineCap: .butt))
-                GaugeArc(fraction: normalized)
-                    .stroke(current >= 0 ? Theme.secondary : Theme.error,
-                            style: StrokeStyle(lineWidth: 18, lineCap: .butt))
-                VStack(spacing: 2) {
-                    Text(String(format: "%+.2f", current))
-                        .font(.metric(44, weight: .semibold))
-                        .foregroundColor(current >= 0 ? Theme.secondary : Theme.error)
-                    Text("A")
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundColor(Theme.onSurfaceVariant)
+                // 表盘底
+                Circle()
+                    .fill(Theme.surfaceLowest)
+                    .overlay(Circle().stroke(Theme.outlineVariant.opacity(0.9), lineWidth: 1))
+                    .padding(size * 0.01)
+
+                // 外圈刻度轨道（完整扫描弧）
+                GaugeArcShape(startAngle: Self.startAngle, sweep: Self.sweepAngle, radiusFraction: 0.92)
+                    .stroke(Theme.onSurfaceVariant.opacity(0.9), style: StrokeStyle(lineWidth: 5, lineCap: .butt))
+                // 红区弧
+                GaugeArcShape(startAngle: redArc.start,
+                              sweep: redArc.sweep,
+                              radiusFraction: 0.92)
+                    .stroke(Theme.error, style: StrokeStyle(lineWidth: 5, lineCap: .butt))
+
+                // 主刻度（红区段为红色）
+                GaugeTickShape(minValue: minValue, maxValue: maxValue, majorStep: majorStep,
+                               startAngle: Self.startAngle, sweep: Self.sweepAngle,
+                               radiusFraction: 0.92, major: true)
+                    .stroke(Theme.onSurfaceVariant.opacity(0.85),
+                            style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                GaugeTickShape(minValue: redRange.lower, maxValue: redRange.upper, majorStep: majorStep,
+                               startAngle: redArc.start,
+                               sweep: redArc.sweep,
+                               radiusFraction: 0.92, major: true)
+                    .stroke(Theme.error, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                // 细分刻度
+                GaugeTickShape(minValue: minValue, maxValue: maxValue, majorStep: majorStep,
+                               startAngle: Self.startAngle, sweep: Self.sweepAngle,
+                               radiusFraction: 0.92, major: false)
+                    .stroke(Theme.onSurfaceVariant.opacity(0.6),
+                            style: StrokeStyle(lineWidth: 1, lineCap: .round))
+                GaugeTickShape(minValue: redRange.lower, maxValue: redRange.upper, majorStep: majorStep,
+                               startAngle: redArc.start,
+                               sweep: redArc.sweep,
+                               radiusFraction: 0.92, major: false)
+                    .stroke(Theme.error.opacity(0.8),
+                            style: StrokeStyle(lineWidth: 1, lineCap: .round))
+
+                // 刻度数字
+                ForEach(majorValues, id: \.self) { v in
+                    let a = angle(for: v) * Double.pi / 180
+                    Text(label(for: v))
+                        .font(.system(size: size > 200 ? 11 : 9, weight: .medium, design: .monospaced))
+                        .foregroundColor(v >= redRange.lower && v <= redRange.upper ? Theme.error : Theme.onSurfaceVariant)
+                        .position(x: size / 2 + cos(a) * r * 0.68,
+                                  y: size / 2 + sin(a) * r * 0.68)
                 }
-                .offset(y: 30)
+
+                // 标题
+                Text(title)
+                    .font(.system(size: size > 200 ? 13 : 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(titleColor)
+                    .position(x: size / 2, y: size * 0.32)
+
+                // 指针
+                GaugeNeedleShape(angleDegrees: angle(for: shown), lengthFraction: 0.88)
+                    .fill(titleColor)
+                    .shadow(color: .black.opacity(0.4), radius: 2, x: 0, y: 1)
+
+                // 中心轴帽
+                Circle()
+                    .fill(RadialGradient(colors: [Theme.onSurface, Theme.onSurfaceVariant],
+                                         center: .topLeading, startRadius: 0, endRadius: 14))
+                    .frame(width: size * 0.075, height: size * 0.075)
+                    .overlay(Circle().stroke(Theme.outlineVariant, lineWidth: 1))
             }
-            .frame(height: 150)
-            HStack {
-                Text(String(format: "+%.0fA", chargeLimit)).foregroundColor(Theme.secondary)
-                Spacer()
-                Text("0A").foregroundColor(Theme.onSurfaceVariant)
-                Spacer()
-                Text(String(format: "-%.0fA", dischargeLimit)).foregroundColor(Theme.error)
-            }
-            .font(.system(size: 10, design: .monospaced))
+            .frame(width: size, height: size)
+            .position(x: geo.size.width / 2, y: geo.size.height / 2)
         }
+        .onAppear(perform: startSweep)
+        .onChange(of: value) { v in
+            guard !sweeping else { return }
+            withAnimation(.easeInOut(duration: 0.4)) { displayed = v }
+        }
+    }
+
+    private var majorValues: [Double] {
+        let step = maxValue >= minValue ? majorStep : -majorStep
+        var values: [Double] = []
+        var v = minValue
+        while (step > 0 ? v <= maxValue + 1e-9 : v >= maxValue - 1e-9) {
+            values.append((v * 1000).rounded() / 1000)
+            v += step
+        }
+        return values
+    }
+
+    private func label(for v: Double) -> String {
+        majorStep >= 1 ? String(format: "%.0f", v) : String(format: "%.1f", v)
+    }
+
+    /// 打开时：从最小值扫到最大值，再回落到实际值
+    private func startSweep() {
+        displayed = minValue
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            withAnimation(.easeInOut(duration: 0.9)) { displayed = maxValue }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                withAnimation(.easeOut(duration: 0.8)) { displayed = value }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) {
+                    sweeping = false
+                    displayed = value
+                }
+            }
+        }
+    }
+}
+
+/// 表盘弧线（radiusFraction 相对可用半径）
+struct GaugeArcShape: Shape {
+    var startAngle: Double
+    var sweep: Double
+    var radiusFraction: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        p.addArc(center: CGPoint(x: rect.midX, y: rect.midY),
+                 radius: min(rect.width, rect.height) / 2 * radiusFraction,
+                 startAngle: .degrees(startAngle),
+                 endAngle: .degrees(startAngle + sweep),
+                 clockwise: false)
+        return p
+    }
+}
+
+/// 刻度线：主刻度 / 细分刻度（每主格分 5 小格）
+struct GaugeTickShape: Shape {
+    var minValue: Double
+    var maxValue: Double
+    var majorStep: Double
+    var startAngle: Double
+    var sweep: Double
+    var radiusFraction: CGFloat
+    var major: Bool
+
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        let c = CGPoint(x: rect.midX, y: rect.midY)
+        let r = min(rect.width, rect.height) / 2 * radiusFraction
+        let ascending = maxValue >= minValue
+        let minorStep = ascending ? majorStep / 5 : -majorStep / 5
+        var v = minValue
+        while ascending ? v <= maxValue + 1e-9 : v >= maxValue - 1e-9 {
+            let idx = abs((v - minValue) / (majorStep / 5))
+            let isMajor = abs(idx.rounded() - idx) < 1e-6 && Int(idx.rounded()) % 5 == 0
+            if isMajor == major {
+                let t = (v - minValue) / (maxValue - minValue)
+                let a = (startAngle + sweep * t) * Double.pi / 180
+                let outer = CGPoint(x: c.x + cos(a) * r, y: c.y + sin(a) * r)
+                let len = major ? r * 0.14 : r * 0.07
+                let inner = CGPoint(x: c.x + cos(a) * (r - len), y: c.y + sin(a) * (r - len))
+                p.move(to: outer)
+                p.addLine(to: inner)
+            }
+            v += minorStep
+        }
+        return p
+    }
+}
+
+/// 指针：从中心指向 angleDegrees 方向，可动画
+struct GaugeNeedleShape: Shape {
+    var angleDegrees: Double
+    var lengthFraction: CGFloat
+
+    var animatableData: Double {
+        get { angleDegrees }
+        set { angleDegrees = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let c = CGPoint(x: rect.midX, y: rect.midY)
+        let r = min(rect.width, rect.height) / 2
+        let len = r * lengthFraction
+        let a = angleDegrees * Double.pi / 180
+        let ux = cos(a), uy = sin(a)
+        let px = -uy, py = ux
+        let halfW: CGFloat = 3.5
+        let tip = CGPoint(x: c.x + ux * len, y: c.y + uy * len)
+        let base = CGPoint(x: c.x + ux * len * 0.12, y: c.y + uy * len * 0.12)
+        let tail = CGPoint(x: c.x - ux * len * 0.14, y: c.y - uy * len * 0.14)
+        var p = Path()
+        p.move(to: tip)
+        p.addLine(to: CGPoint(x: base.x + px * halfW, y: base.y + py * halfW))
+        p.addLine(to: tail)
+        p.addLine(to: CGPoint(x: base.x - px * halfW, y: base.y - py * halfW))
+        p.closeSubpath()
+        return p
     }
 }
 
